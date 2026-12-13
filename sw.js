@@ -4,7 +4,7 @@
 //  Never caches Supabase API calls (they must hit the network).
 // ============================================================
 
-const CACHE_NAME = 'bhakta-mithai-v4';   // bump this when you deploy changes
+const CACHE_NAME = 'bhakta-mithai-v5';   // bump this when you deploy changes
 const APP_SHELL = [
   './',
   './index.html',
