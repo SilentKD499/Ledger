@@ -59,7 +59,7 @@
 
     signOutBtn.addEventListener('click', function () {
       supabase.auth.signOut().then(function () {
-        currentUser = null; lastPushedHash = null; cloudVersion = null;
+        currentUser = null; ready = false; lastPushedHash = null; cloudVersion = null;
         signedIn.hidden = true; signedOut.hidden = false;
         setStatus('', 'Sign in');
       });
@@ -70,10 +70,9 @@
         currentUser = session.user;
         userEl.textContent = currentUser.email;
         signedIn.hidden = false; signedOut.hidden = true;
-        setStatus('busy', 'Syncing...');
-        initialSync();
+        if (!ready) setTimeout(reconcile, 0);
       } else {
-        currentUser = null;
+        currentUser = null; ready = false;
         signedIn.hidden = true; signedOut.hidden = false;
         setStatus('', 'Sign in');
       }
@@ -84,218 +83,107 @@
       return supabase.from('ledger_state').select('*').eq('id', 'main').maybeSingle();
     }
 
-    function stateHasData(state) {
-      if (!state || !state.fyData) return false;
-      return Object.keys(state.fyData).some(function (k) {
-        var d = state.fyData[k];
-        return d && ((d.sales && d.sales.length) ||
-                     (d.expenses && d.expenses.length) ||
-                     (d.employees && d.employees.length));
-      });
+    var ready = false;      // nothing is uploaded until a successful compare
+    var busy  = false;
+    var BASE_KEY = 'bm-sync-base';
+
+    function stable(v) {
+      if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+      if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(function (k) {
+        return JSON.stringify(k) + ':' + stable(v[k]); }).join(',') + '}';
+      return JSON.stringify(v);
+    }
+    function hasRecords(d) {
+      return !!d && ['sales','expenses','employees','advances','savings','inventory']
+        .some(function (k) { return d[k] && d[k].length; });
+    }
+    function stateHasData(s) { return !!(s && s.fyData) && Object.values(s.fyData).some(hasRecords); }
+    // Fingerprint of the records. Ignores key order, the selected year and empty years.
+    function sig(s) {
+      var config = Object.assign({}, (s && s.config) || {});
+      delete config.currentFY; delete config.fyList;
+      var years = {};
+      Object.keys((s && s.fyData) || {}).forEach(function (k) { if (hasRecords(s.fyData[k])) years[k] = s.fyData[k]; });
+      var t = stable({ config: config, years: years }), h = 5381;
+      for (var i = 0; i < t.length; i++) h = ((h << 5) + h + t.charCodeAt(i)) | 0;
+      return t.length + ':' + h;
+    }
+    function getBase() { try { return JSON.parse(localStorage.getItem(BASE_KEY)); } catch (e) { return null; } }
+    function setBase(h) {
+      lastPushedHash = h;
+      localStorage.setItem(BASE_KEY, JSON.stringify({ version: cloudVersion, hash: h }));
+    }
+    function synced(text) {
+      ready = true; setStatus('ok', text);
+      showMsg(msg2El, 'Last sync: ' + new Date().toLocaleTimeString());
+    }
+    function fail(err) {
+      console.error('[sync]', err);
+      setStatus('err', 'Sync error'); showMsg(msg2El, err.message || String(err), true);
+    }
+    function loadCloud(state) {
+      window.LedgerBridge.setState(state);
+      setBase(sig(window.LedgerBridge.getState()));
+      synced('Loaded from cloud');
     }
 
-    function isDuplicateKeyErr(err) {
-      if (!err) return false;
-      var code = err.code || '';
-      var msg  = (err.message || '').toLowerCase();
-      return code === '23505' || msg.indexOf('duplicate key') !== -1;
-    }
-
-    // ---- Initial sync after login ----
-    function initialSync() {
+    // ---- Compare device and cloud, then load, push or ask ----
+    function reconcile() {
+      if (!currentUser || busy) return;
+      busy = true; ready = false;
+      setStatus('busy', 'Checking cloud...');
       fetchCloud().then(function (res) {
-        if (res.error) {
-          console.error('[sync] fetch error:', res.error);
-          setStatus('err', 'Sync error');
-          showMsg(msg2El, res.error.message, true);
-          return;
-        }
-
-        var localState = window.LedgerBridge.getState();
-        var hasLocal   = stateHasData(localState);
-
-        // No row at all → mark as null and push
-        if (!res.data) {
-          cloudVersion = null;
-          return pushData();
-        }
-
-        // Row exists → remember its version (may be 0)
-        cloudVersion = (res.data.version != null) ? res.data.version : 0;
-
-        var hasCloud = stateHasData(res.data.data);
-
-        if (!hasLocal) {
-          window.LedgerBridge.setState(res.data.data);
-          lastPushedHash = JSON.stringify(res.data.data);
-          setStatus('ok', 'Loaded from cloud');
-          return;
-        }
-
-        if (!hasCloud) {
-          // Row exists but is empty — safe to overwrite
-          return pushData();
-        }
-
-        var when = res.data.updated_at ? new Date(res.data.updated_at).toLocaleString() : 'unknown';
-        var useCloud = window.confirm(
-          'Both this device and the cloud have data.\n\n' +
-          'Cloud last updated: ' + when + '\n\n' +
-          'OK  = LOAD cloud data onto this device (safe)\n' +
-          'Cancel = OVERWRITE the cloud with this device\'s data (destructive)'
-        );
-
-        if (useCloud) {
-          window.LedgerBridge.setState(res.data.data);
-          lastPushedHash = JSON.stringify(res.data.data);
-          setStatus('ok', 'Loaded from cloud');
-        } else {
-          pushData();
-        }
-      });
+        busy = false;
+        if (res.error) return fail(res.error);
+        var row = res.data;
+        cloudVersion = row ? (row.version || 0) : null;
+        var local = window.LedgerBridge.getState();
+        if (!row) return pushData();
+        var mine = sig(local), theirs = sig(row.data), base = getBase();
+        if (mine === theirs) { setBase(mine); return synced('Synced'); }
+        if (!stateHasData(local)) return loadCloud(row.data);
+        if (!base && !stateHasData(row.data)) return pushData();
+        if (base && base.hash === mine) return loadCloud(row.data);        // only cloud changed
+        if (base && base.version === cloudVersion) return pushData();      // only this device changed
+        var when = row.updated_at ? new Date(row.updated_at).toLocaleString() : 'unknown';
+        if (window.confirm('This device and the cloud have different data.\nCloud saved: ' + when +
+            '\n\nOK = load the cloud copy onto this device\nCancel = more choices')) return loadCloud(row.data);
+        if (window.confirm('REPLACE the cloud copy with this device\'s data?\n\nOK = replace\nCancel = change nothing')) return pushData();
+        setStatus('err', 'Paused - tap Sync now');
+      }).catch(function (e) { busy = false; fail(e); });
     }
 
-    // ---- Push (INSERT if no row, UPDATE guarded by version if row exists) ----
+    // ---- Push (guarded by version; any clash goes back to reconcile) ----
     function pushData() {
       if (!currentUser || isPushing) return;
       isPushing = true;
       setStatus('busy', 'Syncing...');
-
       var state = window.LedgerBridge.getState();
-      var hash  = JSON.stringify(state);
-      var op;
-
-      if (cloudVersion === null) {
-        // No row yet → INSERT with version 1
-        op = supabase.from('ledger_state').insert({
-          id: 'main',
-          data: state,
-          version: 1,
-          updated_at: new Date().toISOString(),
-          updated_by: currentUser.id
-        }).select();
-      } else {
-        // Row exists → UPDATE only if version matches (optimistic lock)
-        op = supabase.from('ledger_state').update({
-          data: state,
-          version: cloudVersion + 1,
-          updated_at: new Date().toISOString(),
-          updated_by: currentUser.id
-        }).eq('id', 'main').eq('version', cloudVersion).select();
-      }
-
+      var row = { data: state, version: (cloudVersion || 0) + 1,
+                  updated_at: new Date().toISOString(), updated_by: currentUser.id };
+      var table = supabase.from('ledger_state');
+      var op = cloudVersion === null
+        ? table.insert(Object.assign({ id: 'main' }, row)).select()
+        : table.update(row).eq('id', 'main').eq('version', cloudVersion).select();
       op.then(function (res) {
         isPushing = false;
-
-        // ---- Duplicate key race: another device just inserted the first row ----
-        if (res.error && isDuplicateKeyErr(res.error)) {
-          setStatus('busy', 'Racing first push — retrying...');
-          return fetchCloud().then(function (r) {
-            if (r.error || !r.data) {
-              setStatus('err', 'Conflict');
-              showMsg(msg2El, 'Retry failed. Tap Sync now.', true);
-              return;
-            }
-            cloudVersion = (r.data.version != null) ? r.data.version : 0;
-            pushData();
-          });
+        if (res.error && res.error.code !== '23505') return fail(res.error);
+        if (!res.error && res.data && res.data.length) {
+          cloudVersion = res.data[0].version;
+          setBase(sig(state));
+          return synced('Synced');
         }
-
-        if (res.error) {
-          console.error('[sync] push error:', res.error);
-          setStatus('err', 'Sync error');
-          showMsg(msg2El, res.error.message, true);
-          return;
-        }
-
-        // INSERT or UPDATE matched a row
-        if (res.data && res.data.length > 0) {
-          cloudVersion   = res.data[0].version;
-          lastPushedHash = hash;
-          setStatus('ok', 'Synced');
-          showMsg(msg2El, 'Last sync: ' + new Date().toLocaleTimeString());
-          return;
-        }
-
-        // UPDATE returned 0 rows → someone else pushed first
-        setStatus('busy', 'Conflict — pulling latest...');
-        fetchCloud().then(function (r) {
-          if (r.error || !r.data) {
-            setStatus('err', 'Conflict');
-            showMsg(msg2El, 'Could not resolve conflict. Try Sync now.', true);
-            return;
-          }
-          cloudVersion = (r.data.version != null) ? r.data.version : 0;
-          var when = r.data.updated_at ? new Date(r.data.updated_at).toLocaleString() : 'unknown';
-          var useTheirs = window.confirm(
-            'Another admin updated the cloud at ' + when + '.\n\n' +
-            'OK  = LOAD their version (discards your recent changes)\n' +
-            'Cancel = OVERWRITE with your current data'
-          );
-          if (useTheirs) {
-            window.LedgerBridge.setState(r.data.data);
-            lastPushedHash = JSON.stringify(r.data.data);
-            setStatus('ok', 'Loaded latest');
-          } else {
-            pushData(); // retry with fresh version
-          }
-        });
-      });
+        reconcile();
+      }).catch(function (e) { isPushing = false; fail(e); });
     }
 
     // ---- Sync now ----
-    syncNowBtn.addEventListener('click', function () {
-      if (!currentUser) return;
-      setStatus('busy', 'Checking cloud...');
-      fetchCloud().then(function (res) {
-        if (res.error) {
-          setStatus('err', 'Sync error');
-          showMsg(msg2El, res.error.message, true);
-          return;
-        }
-        if (!res.data) {
-          cloudVersion = null;
-          return pushData();
-        }
-        var fresh = (res.data.version != null) ? res.data.version : 0;
-        if (cloudVersion !== null && fresh > cloudVersion) {
-          var when = res.data.updated_at ? new Date(res.data.updated_at).toLocaleString() : 'unknown';
-          var load = window.confirm(
-            'Cloud was updated by another admin at ' + when + '.\n\n' +
-            'OK  = LOAD their version\n' +
-            'Cancel = OVERWRITE with your current data'
-          );
-          if (load) {
-            cloudVersion = fresh;
-            window.LedgerBridge.setState(res.data.data);
-            lastPushedHash = JSON.stringify(res.data.data);
-            setStatus('ok', 'Loaded latest');
-            return;
-          }
-        }
-        cloudVersion = fresh;
-        pushData();
-      });
-    });
+    syncNowBtn.addEventListener('click', reconcile);
 
     // ---- Auto-push poll ----
     setInterval(function () {
-      if (!currentUser || isPushing) return;
-      var h = JSON.stringify(window.LedgerBridge.getState());
-      if (lastPushedHash === null) { lastPushedHash = h; return; }
-      if (h !== lastPushedHash) pushData();
+      if (!currentUser || !ready || isPushing || busy) return;
+      if (sig(window.LedgerBridge.getState()) !== lastPushedHash) pushData();
     }, 3000);
-
-    // ---- Resume existing session ----
-    supabase.auth.getSession().then(function (res) {
-      var session = res.data && res.data.session;
-      if (session && session.user) {
-        currentUser = session.user;
-        userEl.textContent = currentUser.email;
-        signedIn.hidden = false; signedOut.hidden = true;
-        setStatus('busy', 'Syncing...');
-        initialSync();
-      }
-    });
   }
 })();
