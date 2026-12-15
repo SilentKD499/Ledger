@@ -4,13 +4,14 @@
 //  Never caches Supabase API calls (they must hit the network).
 // ============================================================
 
-const CACHE_NAME = 'bhakta-mithai-v6';   // bump this when you deploy changes
+const CACHE_NAME = 'bhakta-mithai-v7';   // bump this when you deploy changes
 const APP_SHELL = [
   './',
   './index.html',
   './manifest.json',
   './icon.svg',
   './calculator.js',
+  './extras.js',
   './sync-boot.js',
   // CDN libraries
   'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
